@@ -39,12 +39,13 @@ class DashboardRepository:
                 cursor = conn.cursor(cursor_factory=RealDictCursor)
     
                 # Calculate time thresholds
-                twenty_four_hours_ago = time.time() - (24 * 3600)
-                one_hour_ago = time.time() - 3600
+                as_of = time.time()
+                twenty_four_hours_ago = as_of - 86400
+                one_hour_ago = as_of - 3600
     
                 # Build WHERE clause for gateway filtering (parameterized for security)
-                where_conditions = ["timestamp > %s"]
-                params = [twenty_four_hours_ago]
+                where_conditions = ["timestamp > %s", "timestamp <= %s"]
+                params = [twenty_four_hours_ago, as_of]
                 if gateway_id:
                     where_conditions.append("gateway_id = %s")
                     params.append(gateway_id)
@@ -52,17 +53,19 @@ class DashboardRepository:
                 where_clause = "WHERE " + " AND ".join(where_conditions)
     
                 # Get basic node count (this is fast and separate)
-                cursor.execute("SELECT COUNT(*) as total_nodes FROM node_info")
-                total_nodes = cursor.fetchone()["total_nodes"]
+                # Node counts are computed in the packet statistics snapshot.
     
                 # Single optimized query for all packet statistics
-                stats_params = [one_hour_ago, time.time()] + params
+                stats_params = [one_hour_ago, as_of] + params
     
                 cursor.execute(
                     """
+                    WITH packet_stats AS (
                     SELECT
                         COUNT(*) as total_packets,
-                        COUNT(DISTINCT CASE WHEN from_node_id IS NOT NULL THEN from_node_id END) as active_nodes_24h,
+                        ARRAY_AGG(DISTINCT from_node_id)
+                            FILTER (WHERE from_node_id IS NOT NULL)
+                            AS active_node_ids,
                         COUNT(CASE WHEN timestamp > %s THEN 1 END) as recent_packets,
                         COUNT(DISTINCT gateway_id)
                             FILTER (WHERE timestamp <= %s) AS total_gateways,
@@ -74,7 +77,30 @@ class DashboardRepository:
                              ELSE 0 END as success_rate
                     FROM packet_history
                     """
-                    + where_clause,
+                    + where_clause
+                    + """
+                    )
+                    SELECT
+                        ps.total_packets,
+                        ps.recent_packets,
+                        ps.total_gateways,
+                        ps.avg_rssi,
+                        ps.avg_snr,
+                        ps.successful_packets,
+                        ps.success_rate,
+                        COALESCE(
+                            cardinality(ps.active_node_ids), 0
+                        ) AS observed_active_nodes_24h,
+                        (
+                            SELECT COUNT(*)
+                            FROM unnest(ps.active_node_ids) a(node_id)
+                            JOIN node_info ni USING (node_id)
+                        ) AS active_nodes_24h,
+                        (
+                            SELECT COUNT(*) FROM node_info
+                        ) AS total_nodes
+                    FROM packet_stats ps
+                    """,
                     stats_params,
                 )
     
@@ -125,14 +151,14 @@ class DashboardRepository:
                     total_packets_all_time = cursor.fetchone()["total"]
     
                 # Get packet types separately (more efficient than JSON aggregation in PostgreSQL)
-                packet_types_params = [twenty_four_hours_ago]
+                packet_types_params = [twenty_four_hours_ago, as_of]
                 if gateway_id:
                     packet_types_params.append(gateway_id)
                 cursor.execute(
                     """
                     SELECT portnum_name, COUNT(*) as count
                     FROM packet_history
-                    WHERE portnum_name IS NOT NULL AND timestamp > %s
+                    WHERE portnum_name IS NOT NULL AND timestamp > %s AND timestamp <= %s
                     """
                     + (" AND gateway_id = %s" if gateway_id else "")
                     + """
@@ -146,9 +172,14 @@ class DashboardRepository:
     
     
                 return {
-                    "total_nodes": total_nodes,
+                    "total_nodes": stats_row["total_nodes"],
                     "total_gateways": stats_row["total_gateways"] or 0,
                     "active_nodes_24h": stats_row["active_nodes_24h"] or 0,
+                    "observed_active_nodes_24h": stats_row["observed_active_nodes_24h"],
+                    "unregistered_active_nodes_24h": (
+                        stats_row["observed_active_nodes_24h"]
+                        - stats_row["active_nodes_24h"]
+                    ),
                     "total_packets": total_packets_all_time or 0,
                     "recent_packets": stats_row["recent_packets"] or 0,
                     "avg_rssi": round(stats_row["avg_rssi"], 1)

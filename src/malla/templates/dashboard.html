@@ -71,7 +71,7 @@
                 <div class="card-body card-metric">
                     <div class="metric-value">{{ stats.total_nodes }}</div>
                     <div class="metric-label" data-bs-toggle="tooltip"
-                        title="Total number of unique nodes ever seen by the network">Total Nodes <i
+                        title="Total number of nodes registered in the node database">Registered Nodes <i
                             class="bi bi-info-circle-fill text-muted small"></i></div>
                     <small class="text-muted">Known mesh participants</small>
                 </div>
@@ -84,11 +84,15 @@
                         style="-webkit-text-fill-color: initial; background: none; color: var(--bs-success) !important;">
                         {{ stats.active_nodes_24h }}</div>
                     <div class="metric-label" data-bs-toggle="tooltip"
-                        title="Nodes that have sent a packet in the last 24 hours">Active Nodes (24h) <i
+                        title="Registered nodes that have sent a packet in the last 24 hours">Active Nodes (24h) <i
                             class="bi bi-info-circle-fill text-muted small"></i></div>
                     {% set total_nodes_safe = stats.total_nodes if stats.total_nodes > 0 else 1 %}
-                    {% set coverage_pct = (stats.active_nodes_24h / total_nodes_safe * 100)|int %}
-                    <small class="text-muted">{{ coverage_pct }}% network coverage</small>
+                    {% set coverage_pct = (stats.active_nodes_24h / total_nodes_safe * 100)|round(1) %}
+                    <small class="text-muted">{{ coverage_pct }}% registered node activity</small>
+                    <small class="d-block text-muted">
+                        {{ stats.observed_active_nodes_24h }} observed senders
+                        ({{ stats.unregistered_active_nodes_24h }} unregistered)
+                    </small>
                 </div>
             </div>
         </div>
@@ -169,10 +173,10 @@
                 </div>
                 <div class="card-body">
                     <div class="mb-3">
-                        <h6>Network Coverage</h6>
+                        <h6>Registered Node Activity</h6>
                         <div class="progress mb-2">
                             {% set total_nodes_safe = stats.total_nodes if stats.total_nodes > 0 else 1 %}
-                            {% set activity_percentage = (stats.active_nodes_24h / total_nodes_safe * 100)|int %}
+                            {% set activity_percentage = (stats.active_nodes_24h / total_nodes_safe * 100)|round(1) %}
                             {% set coverage_class = 'bg-success' if activity_percentage >= 70 else 'bg-warning' if
                             activity_percentage >= 40 else 'bg-danger' %}
                             <div class="progress-bar {{ coverage_class }}" style="width: {{ activity_percentage }}%;">
@@ -448,7 +452,7 @@
                     <div class="col-12">
                         <strong>Network Health:</strong><br>
                         {% set total_nodes_safe = stats.total_nodes if stats.total_nodes > 0 else 1 %}
-                        {% set activity_percentage = (stats.active_nodes_24h / total_nodes_safe * 100)|int %}
+                        {% set activity_percentage = (stats.active_nodes_24h / total_nodes_safe * 100)|round(1) %}
                         {% if activity_percentage >= 70 %}
                         <span class="text-success">Excellent</span>
                         {% elif activity_percentage >= 40 %}

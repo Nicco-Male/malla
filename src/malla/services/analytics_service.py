@@ -546,16 +546,26 @@ class AnalyticsService:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
 
             # Get total node count
-            cursor.execute("SELECT COUNT(*) as total_nodes FROM node_info")
-            total_nodes = cursor.fetchone()["total_nodes"]
+            # Node counts are computed together below.
 
             # Build WHERE clause for packet filtering
-            where_conditions: list[str] = ["timestamp >= %s"]
-            params: list[Any] = [since_timestamp]
+            where_conditions: list[str] = [
+                "timestamp >= %s",
+                "timestamp <= %s",
+            ]
+            params: list[Any] = [since_timestamp, time.time()]
 
             if filters.get("gateway_id"):
                 where_conditions.append("gateway_id = %s")
                 params.append(filters["gateway_id"])
+
+            if filters.get("from_node"):
+                where_conditions.append("from_node_id = %s")
+                params.append(filters["from_node"])
+
+            if filters.get("hop_count") is not None:
+                where_conditions.append("(hop_start - hop_limit) = %s")
+                params.append(filters["hop_count"])
 
             where_clause = " AND ".join(where_conditions)
 
@@ -571,11 +581,14 @@ class AnalyticsService:
                     GROUP BY from_node_id
                 )
                 SELECT
-                    COUNT(*) as active_nodes,
-                    SUM(CASE WHEN packet_count > 100 THEN 1 ELSE 0 END) as very_active,
-                    SUM(CASE WHEN packet_count > 10 AND packet_count <= 100 THEN 1 ELSE 0 END) as moderately_active,
-                    SUM(CASE WHEN packet_count >= 1 AND packet_count <= 10 THEN 1 ELSE 0 END) as lightly_active
+                    COUNT(*) AS observed_active_nodes,
+                    COUNT(ni.node_id) AS active_nodes,
+                    (SELECT COUNT(*) FROM node_info) AS total_nodes,
+                    SUM(CASE WHEN ni.node_id IS NOT NULL AND packet_count > 100 THEN 1 ELSE 0 END) as very_active,
+                    SUM(CASE WHEN ni.node_id IS NOT NULL AND packet_count > 10 AND packet_count <= 100 THEN 1 ELSE 0 END) as moderately_active,
+                    SUM(CASE WHEN ni.node_id IS NOT NULL AND packet_count >= 1 AND packet_count <= 10 THEN 1 ELSE 0 END) as lightly_active
                 FROM node_activity
+                LEFT JOIN node_info ni ON ni.node_id = node_activity.from_node_id
             """,
                 params,
             )
@@ -593,6 +606,8 @@ class AnalyticsService:
                     except Exception:
                         pass
 
+        total_nodes = activity_row["total_nodes"]
+        observed_active_nodes = activity_row["observed_active_nodes"] or 0
         active_nodes = activity_row["active_nodes"] or 0
         inactive_nodes = total_nodes - active_nodes
 
@@ -606,6 +621,8 @@ class AnalyticsService:
         return {
             "total_nodes": total_nodes,
             "active_nodes": active_nodes,
+            "observed_active_nodes": observed_active_nodes,
+            "unregistered_active_nodes": observed_active_nodes - active_nodes,
             "inactive_nodes": inactive_nodes,
             "activity_rate": round((active_nodes / total_nodes * 100), 2)
             if total_nodes > 0
