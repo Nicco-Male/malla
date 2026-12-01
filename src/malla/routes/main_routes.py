@@ -3,6 +3,8 @@ Main routes for the Meshtastic Mesh Health Web UI
 """
 
 import logging
+import threading
+import time
 
 from flask import Blueprint, render_template, request
 
@@ -19,18 +21,46 @@ main_bp = Blueprint("main", __name__)
 register_metrics(main_bp)
 
 
+
+_dashboard_cache_lock = threading.Lock()
+_dashboard_cache = None
+_dashboard_cache_expires = 0.0
+_dashboard_cache_ttl = 60.0
+
+
+def _get_cached_dashboard_stats():
+    """Share one dashboard snapshot between concurrent requests."""
+    global _dashboard_cache, _dashboard_cache_expires
+
+    with _dashboard_cache_lock:
+        now = time.monotonic()
+
+        if (
+            _dashboard_cache is not None
+            and now < _dashboard_cache_expires
+        ):
+            logger.info("Dashboard cache HIT")
+            return _dashboard_cache
+
+        logger.info("Dashboard cache MISS")
+        stats = DashboardRepository.get_stats()
+
+        _dashboard_cache = stats
+        _dashboard_cache_expires = (
+            time.monotonic() + _dashboard_cache_ttl
+        )
+
+        return stats
+
+
 @main_bp.route("/")
 def dashboard():
     """Dashboard route with network statistics."""
     try:
         # Get basic dashboard stats
-        stats = DashboardRepository.get_stats()
+        stats = _get_cached_dashboard_stats()
 
-        # Get gateway statistics from the new cached service
-        from ..services.gateway_service import GatewayService
-
-        gateway_stats = GatewayService.get_gateway_statistics(hours=24)
-        gateway_count = gateway_stats.get("total_gateways", 0)
+        gateway_count = stats.get("total_gateways", 0)
 
         return render_template(
             "dashboard.html",
@@ -40,7 +70,7 @@ def dashboard():
     except Exception as e:
         logger.error(f"Error loading dashboard: {e}")
         # Fallback to basic stats without gateway info
-        stats = DashboardRepository.get_stats()
+        stats = _get_cached_dashboard_stats()
         return render_template(
             "dashboard.html",
             stats=stats,

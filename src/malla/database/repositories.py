@@ -56,7 +56,7 @@ class DashboardRepository:
                 total_nodes = cursor.fetchone()["total_nodes"]
     
                 # Single optimized query for all packet statistics
-                stats_params = [one_hour_ago] + params
+                stats_params = [one_hour_ago, time.time()] + params
     
                 cursor.execute(
                     """
@@ -64,6 +64,8 @@ class DashboardRepository:
                         COUNT(*) as total_packets,
                         COUNT(DISTINCT CASE WHEN from_node_id IS NOT NULL THEN from_node_id END) as active_nodes_24h,
                         COUNT(CASE WHEN timestamp > %s THEN 1 END) as recent_packets,
+                        COUNT(DISTINCT gateway_id)
+                            FILTER (WHERE timestamp <= %s) AS total_gateways,
                         AVG(CASE WHEN rssi IS NOT NULL AND rssi != 0 THEN rssi END) as avg_rssi,
                         AVG(CASE WHEN snr IS NOT NULL THEN snr END) as avg_snr,
                         SUM(CASE WHEN processed_successfully = TRUE THEN 1 ELSE 0 END) as successful_packets,
@@ -85,11 +87,42 @@ class DashboardRepository:
                     total_where += " AND gateway_id = %s"
                     total_params.append(gateway_id)
     
-                cursor.execute(
-                    "SELECT COUNT(*) as total FROM packet_history " + total_where,
-                    total_params,
-                )
-                total_packets_all_time = cursor.fetchone()["total"]
+                # Persistent global packet counter for large datasets.
+                total_packets_all_time = None
+
+                if not gateway_id:
+                    cursor.execute(
+                        "SELECT to_regclass("
+                        "'public.malla_world_packet_counter'"
+                        ") AS counter_table"
+                    )
+
+                    if cursor.fetchone()["counter_table"] is not None:
+                        cursor.execute("""
+                            SELECT base_count + delta_count AS total
+                            FROM public.malla_world_packet_counter
+                            WHERE singleton
+                        """)
+                        counter_row = cursor.fetchone()
+
+                        if counter_row is not None:
+                            total_packets_all_time = counter_row["total"]
+
+                        if total_packets_all_time is not None:
+                            logger.info(
+                                "Dashboard persistent packet counter: %s",
+                                total_packets_all_time,
+                            )
+
+                # Preserve exact counts for filtered queries and databases
+                # where the optional counter has not been initialized.
+                if total_packets_all_time is None:
+                    cursor.execute(
+                        "SELECT COUNT(*) as total FROM packet_history "
+                        + total_where,
+                        total_params,
+                    )
+                    total_packets_all_time = cursor.fetchone()["total"]
     
                 # Get packet types separately (more efficient than JSON aggregation in PostgreSQL)
                 packet_types_params = [twenty_four_hours_ago]
@@ -114,6 +147,7 @@ class DashboardRepository:
     
                 return {
                     "total_nodes": total_nodes,
+                    "total_gateways": stats_row["total_gateways"] or 0,
                     "active_nodes_24h": stats_row["active_nodes_24h"] or 0,
                     "total_packets": total_packets_all_time or 0,
                     "recent_packets": stats_row["recent_packets"] or 0,
