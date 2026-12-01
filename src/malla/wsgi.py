@@ -59,7 +59,7 @@ def main():
         logger.info("=" * 60)
         logger.info(f"Database: {describe_database_target(cfg)}")
         logger.info(f"Web UI: http://{cfg.host}:{cfg.port}")
-        logger.info("Workers: auto-detected")
+        logger.info("Workers: 1, threads: 8")
         logger.info(f"Debug mode: {cfg.debug}")
         logger.info("=" * 60)
         logger.info("")
@@ -67,14 +67,15 @@ def main():
         # Configure Gunicorn
         gunicorn_config = {
             "bind": f"{cfg.host}:{cfg.port}",
-            "workers": None,  # Let Gunicorn auto-detect based on CPU cores
-            "worker_class": "sync",
+            "workers": 1,  # Let Gunicorn auto-detect based on CPU cores
+            "worker_class": "gthread",
+            "threads": 8,
             "worker_connections": 1000,
             "max_requests": 1000,
             "max_requests_jitter": 50,
             "timeout": 30,
             "keepalive": 2,
-            "preload_app": True,
+            "preload_app": False,
             "access_log_format": '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s "%(f)s" "%(a)s" %(D)s',
             "accesslog": "-",  # Log to stdout
             "errorlog": "-",  # Log to stderr
@@ -101,11 +102,11 @@ def main():
                         self.cfg.set(key.lower(), value)
 
             def load(self):
-                return self.application
+                return get_application()
 
         # Start Gunicorn
         logger.info(f"Starting Gunicorn server on {cfg.host}:{cfg.port}")
-        MallaWSGIApplication(get_application(), gunicorn_config).run()
+        MallaWSGIApplication(application, gunicorn_config).run()
 
     except ImportError:
         logger.error(

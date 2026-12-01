@@ -1033,6 +1033,7 @@ class TracerouteService:
                 limit=limit_packets,
                 filters=filters,
                 group_packets=False,  # Disable grouping to avoid payload corruption
+                include_total=False,
             )
 
             # Track nodes and links

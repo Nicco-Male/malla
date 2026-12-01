@@ -2952,6 +2952,7 @@ class TracerouteRepository:
         order_dir: str = "desc",
         search: str | None = None,
         group_packets: bool = False,
+        include_total: bool = True,
     ) -> dict[str, Any]:
         """Get traceroute packets with filtering and optional grouping."""
         if filters is None:
@@ -3352,11 +3353,13 @@ class TracerouteRepository:
                         fetch_offset = offset
     
                     # Get total count (before route filtering)
-                    cursor.execute(
-                        "SELECT COUNT(*) as total FROM packet_history " + where_clause,
-                        params,
-                    )
-                    total_count_before_filter = cursor.fetchone()["total"]
+                    total_count_before_filter = None
+                    if include_total:
+                        cursor.execute(
+                            "SELECT COUNT(*) as total FROM packet_history " + where_clause,
+                            params,
+                        )
+                        total_count_before_filter = cursor.fetchone()["total"]
     
                     # Main query
                     valid_order_columns = [
@@ -3585,68 +3588,72 @@ class LocationRepository:
                 per_node_packet_lookback = int(filters.get("location_packet_lookback", 5))
                 per_node_packet_lookback = max(1, per_node_packet_lookback)
     
+
+                position_predicate = """
+                    ph.portnum IN (3, 73)
+                    AND ph.raw_payload IS NOT NULL
+                    AND ph.from_node_id IS NOT NULL
+                """
+
+                if node_ids_params:
+                    candidate_sql = """
+                        SELECT DISTINCT node_id
+                        FROM unnest(%s::bigint[]) AS ids(node_id)
+                    """
+                    candidate_params = [node_ids_params]
+                else:
+                    candidate_sql = (
+                        "SELECT DISTINCT ph.from_node_id AS node_id "
+                        "FROM packet_history ph WHERE "
+                        + position_predicate
+                        + time_filter
+                    )
+                    candidate_params = list(time_params)
+
                 query = (
-                    """
-                    WITH ranked_positions AS (
-                        SELECT
-                            ph.from_node_id as node_id,
-                            ph.portnum,
-                            ph.timestamp,
-                            ph.raw_payload,
-                            row_number() OVER (
-                                PARTITION BY ph.from_node_id
-                                ORDER BY ph.timestamp DESC
-                            ) as row_num
-                        FROM packet_history ph
-                        WHERE ph.portnum IN (3, 73)
-                        AND ph.raw_payload IS NOT NULL
-                        AND ph.from_node_id IS NOT NULL
-                    """
-                    + (node_ids_clause if node_ids_clause else "")
-                    + time_filter
+                    "WITH candidate_nodes AS ("
+                    + candidate_sql
                     + """
                     )
                     SELECT
-                        rp.node_id,
+                        cn.node_id,
                         rp.portnum,
                         rp.timestamp,
                         rp.raw_payload,
-                        rp.row_num,
+                        row_number() OVER (
+                            PARTITION BY cn.node_id
+                            ORDER BY rp.timestamp DESC
+                        ) AS row_num,
                         ni.long_name,
                         ni.short_name,
                         ni.hw_model,
                         ni.role,
                         ni.primary_channel,
-                        ('!' || lpad(to_hex(rp.node_id), 8, '0')) as hex_id
-                    FROM ranked_positions rp
-                    LEFT JOIN node_info ni ON rp.node_id = ni.node_id
-                    WHERE rp.row_num <= %s
-                    """
+                        ('!' || lpad(to_hex(cn.node_id), 8, '0')) AS hex_id
+                    FROM candidate_nodes cn
+                    CROSS JOIN LATERAL (
+                        SELECT
+                            ph.portnum,
+                            ph.timestamp,
+                            ph.raw_payload
+                        FROM packet_history ph
+                        WHERE ph.from_node_id = cn.node_id
+                          AND """
+                    + position_predicate
+                    + time_filter
                     + """
-                    ORDER BY rp.node_id, rp.row_num
-                """
+                        ORDER BY ph.timestamp DESC
+                        LIMIT %s
+                    ) rp
+                    LEFT JOIN node_info ni
+                        ON cn.node_id = ni.node_id
+                    ORDER BY cn.node_id, row_num
+                    """
                 )
-    
-                # Ensure we have optimal indexes for this query
-                # This index supports the DISTINCT ON query pattern efficiently
-                try:
-                    cursor.execute("""
-                        CREATE INDEX IF NOT EXISTS idx_packet_history_position_lookup
-                        ON packet_history(from_node_id, timestamp DESC)
-                        WHERE portnum IN (3, 73) AND raw_payload IS NOT NULL AND from_node_id IS NOT NULL
-                    """)
-                    # Also ensure portnum index exists for the WHERE clause
-                    cursor.execute("""
-                        CREATE INDEX IF NOT EXISTS idx_packet_history_portnum_position
-                        ON packet_history(portnum, timestamp DESC)
-                        WHERE portnum IN (3, 73) AND raw_payload IS NOT NULL
-                    """)
-                except Exception as e:
-                    logger.debug(f"Index creation skipped or failed: {e}")
-    
+
                 query_start = time.time()
                 # Combine all parameters: node_ids first, then time filters, then row limit
-                all_params = node_ids_params + time_params + [per_node_packet_lookback]
+                all_params = candidate_params + time_params + [per_node_packet_lookback]
                 cursor.execute(query, all_params)
                 raw_rows = cursor.fetchall()
                 timing_breakdown["sql_query"] = time.time() - query_start
