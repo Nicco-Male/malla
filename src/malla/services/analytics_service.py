@@ -4,6 +4,7 @@ Analytics service for Meshtastic Mesh Health Web UI
 
 import logging
 import time
+import threading
 from collections import defaultdict
 from typing import Any
 
@@ -24,6 +25,7 @@ class AnalyticsService:
     _CACHE: dict[
         tuple[str | None, int | None, int | None], tuple[float, dict[str, Any]]
     ] = {}
+    _CACHE_LOCKS = tuple(threading.Lock() for _ in range(32))
     _CACHE_TTL_SEC: int = 60  # one minute cache window
 
     @staticmethod
@@ -399,76 +401,81 @@ class AnalyticsService:
             hours = 24 * 7
 
         cache_key = (gateway_id, from_node, hop_count, hours)
-        now_ts = time.time()
+        lock_index = hash(cache_key) % len(AnalyticsService._CACHE_LOCKS)
+        with AnalyticsService._CACHE_LOCKS[lock_index]:
+            logger.debug("Analytics cache lookup key=%r", cache_key)
+            now_ts = time.time()
 
-        # Return cached value if still valid
-        cached = AnalyticsService._CACHE.get(cache_key)
-        if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
-            return cached[1]
+            # Return cached value if still valid
+            cached = AnalyticsService._CACHE.get(cache_key)
+            if cached and (now_ts - cached[0] < AnalyticsService._CACHE_TTL_SEC):
+                logger.info("Analytics cache HIT key=%r", cache_key)
+                return cached[1]
 
-        logger.info(
-            "Computing analytics data (cache miss): gateway_id=%s, from_node=%s, hop_count=%s",
-            gateway_id,
-            from_node,
-            hop_count,
-        )
-
-        try:
-            # Build filters object
-            filters: dict[str, Any] = {}
-            if gateway_id:
-                filters["gateway_id"] = gateway_id
-            if from_node:
-                filters["from_node"] = from_node
-            if hop_count is not None:
-                filters["hop_count"] = hop_count
-
-            since_timestamp = now_ts - hours * 3600
-            seven_days_ago = now_ts - 7 * 24 * 3600
-
-            def timed_stage(func, *args):
-                started = time.perf_counter()
-                try:
-                    return func(*args)
-                finally:
-                    logger.info(
-                        "Analytics stage %s: %.3fs",
-                        func.__name__,
-                        time.perf_counter() - started,
-                    )
-
-            packet_stats = timed_stage(AnalyticsService._get_packet_statistics, filters, since_timestamp
-            )
-            node_stats = timed_stage(AnalyticsService._get_node_activity_statistics, filters, since_timestamp
-            )
-            signal_stats = timed_stage(AnalyticsService._get_signal_quality_statistics, filters, since_timestamp
-            )
-            temporal_stats = timed_stage(AnalyticsService._get_temporal_patterns, filters, since_timestamp, now_ts)
-            top_nodes = timed_stage(AnalyticsService._get_top_active_nodes, filters, seven_days_ago)
-            packet_types = timed_stage(AnalyticsService._get_packet_type_distribution, filters, since_timestamp
-            )
-            gateway_stats = timed_stage(AnalyticsService._get_gateway_distribution, filters, since_timestamp
+            logger.info("Analytics cache MISS key=%r", cache_key)
+            logger.info(
+                "Computing analytics data (cache miss): gateway_id=%s, from_node=%s, hop_count=%s",
+                gateway_id,
+                from_node,
+                hop_count,
             )
 
-            result = {
-                "packet_statistics": packet_stats,
-                "node_statistics": node_stats,
-                "signal_quality": signal_stats,
-                "temporal_patterns": temporal_stats,
-                "top_nodes": top_nodes,
-                "packet_types": packet_types,
-                "gateway_distribution": gateway_stats,
-            }
+            try:
+                # Build filters object
+                filters: dict[str, Any] = {}
+                if gateway_id:
+                    filters["gateway_id"] = gateway_id
+                if from_node:
+                    filters["from_node"] = from_node
+                if hop_count is not None:
+                    filters["hop_count"] = hop_count
 
-            # Save to cache
-            AnalyticsService._CACHE[cache_key] = (time.time(), result)
+                since_timestamp = now_ts - hours * 3600
+                seven_days_ago = now_ts - 7 * 24 * 3600
 
-            logger.info("Analytics data computed successfully (cached)")
-            return result
+                def timed_stage(func, *args):
+                    started = time.perf_counter()
+                    try:
+                        return func(*args)
+                    finally:
+                        logger.info(
+                            "Analytics stage %s: %.3fs",
+                            func.__name__,
+                            time.perf_counter() - started,
+                        )
 
-        except Exception as e:
-            logger.error(f"Error getting analytics data: {e}")
-            raise
+                packet_stats = timed_stage(AnalyticsService._get_packet_statistics, filters, since_timestamp
+                )
+                node_stats = timed_stage(AnalyticsService._get_node_activity_statistics, filters, since_timestamp
+                )
+                signal_stats = timed_stage(AnalyticsService._get_signal_quality_statistics, filters, since_timestamp
+                )
+                temporal_stats = timed_stage(AnalyticsService._get_temporal_patterns, filters, since_timestamp, now_ts)
+                top_nodes = timed_stage(AnalyticsService._get_top_active_nodes, filters, seven_days_ago)
+                packet_types = timed_stage(AnalyticsService._get_packet_type_distribution, filters, since_timestamp
+                )
+                gateway_stats = timed_stage(AnalyticsService._get_gateway_distribution, filters, since_timestamp
+                )
+
+                result = {
+                    "packet_statistics": packet_stats,
+                    "node_statistics": node_stats,
+                    "signal_quality": signal_stats,
+                    "temporal_patterns": temporal_stats,
+                    "top_nodes": top_nodes,
+                    "packet_types": packet_types,
+                    "gateway_distribution": gateway_stats,
+                }
+
+                # Save to cache
+                AnalyticsService._CACHE[cache_key] = (time.time(), result)
+
+                logger.info("Analytics data computed successfully (cached)")
+                return result
+
+            except Exception as e:
+                logger.error(f"Error getting analytics data: {e}")
+                raise
 
     @staticmethod
     def _get_packet_statistics(filters: dict, since_timestamp: float) -> dict[str, Any]:
