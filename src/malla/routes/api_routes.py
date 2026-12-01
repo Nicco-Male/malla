@@ -2,6 +2,7 @@
 API routes for the Meshtastic Mesh Health Web UI
 """
 
+import gzip
 import json
 import logging
 import re
@@ -53,9 +54,10 @@ TRACER = trace.get_tracer(__name__)
 register_metrics(api_bp)
 
 # Lightweight in-process cache for expensive location responses
-_locations_cache: dict[str, tuple[dict[str, Any], float]] = {}
+_locations_cache: dict[tuple[str, ...], tuple[tuple[bytes, bytes], float]] = {}
 _locations_cache_lock = threading.Lock()
 LOCATION_CACHE_TTL = 30  # seconds
+LOCATION_CACHE_MAX_ENTRIES = 4
 MAX_NODE_PAGE_SIZE = 10000
 MAX_TRACEROUTE_PAGE_SIZE = 2000
 DB_RETRY_AFTER_SECONDS = 5
@@ -2408,6 +2410,25 @@ def api_chat_messages():
         return jsonify({"error": str(e), "messages": []}), 500
 
 
+
+def _location_http_response(payload):
+    raw_body, gzip_body = payload
+
+    use_gzip = request.accept_encodings["gzip"] > 0
+
+    response = Response(
+        gzip_body if use_gzip else raw_body,
+        mimetype="application/json",
+    )
+
+    response.vary.add("Accept-Encoding")
+
+    if use_gzip:
+        response.headers["Content-Encoding"] = "gzip"
+
+    return response
+
+
 @api_bp.route("/locations")
 def api_locations():
     """
@@ -2432,7 +2453,7 @@ def api_locations():
         request.args.get("gateway_id", ""),
         request.args.get("search", ""),
     ]
-    cache_key = "_".join(str(p) for p in cache_key_parts)
+    cache_key = tuple(str(p) for p in cache_key_parts)
 
     # Check cache (30 second TTL)
     now = time.time()
@@ -2442,7 +2463,7 @@ def api_locations():
             cached_data, cached_time = cached_entry
             if now - cached_time < LOCATION_CACHE_TTL:
                 logger.debug("Returning cached /api/locations response")
-                return safe_jsonify(cached_data)
+                return _location_http_response(cached_data)
             else:
                 # Drop stale entry
                 _locations_cache.pop(cache_key, None)
@@ -2530,9 +2551,19 @@ def api_locations():
         }
 
         # Cache the response (prune stale entries opportunistically)
+        raw_body = safe_jsonify(response_data).get_data()
+        gzip_body = gzip.compress(raw_body, compresslevel=3)
+        encoded_payload = (raw_body, gzip_body)
+
+        logger.info(
+            "Location JSON compression: %s -> %s bytes",
+            len(raw_body),
+            len(gzip_body),
+        )
+
         cache_time = time.time()
         with _locations_cache_lock:
-            _locations_cache[cache_key] = (response_data, cache_time)
+            _locations_cache[cache_key] = (encoded_payload, cache_time)
             stale_keys = [
                 key
                 for key, (_data, ts) in _locations_cache.items()
@@ -2541,7 +2572,14 @@ def api_locations():
             for key in stale_keys:
                 _locations_cache.pop(key, None)
 
-        return safe_jsonify(response_data)
+            while len(_locations_cache) > LOCATION_CACHE_MAX_ENTRIES:
+                oldest = min(
+                    _locations_cache,
+                    key=lambda key: _locations_cache[key][1],
+                )
+                _locations_cache.pop(oldest, None)
+
+        return _location_http_response(encoded_payload)
     except DatabaseConnectionError as e:
         logger.error(f"Database connection error in API locations: {e}")
         return _database_connection_response(e)

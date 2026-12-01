@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 _connection_pool: ThreadedConnectionPool | None = None
 _migration_lock = threading.Lock()
 _migrations_initialized = False
+_migration_retry_after = 0.0
 
 
 def get_db_connection() -> Any:
@@ -289,31 +290,68 @@ def _ensure_schema_migrations(cursor: Any) -> None:
 
 
 def _run_schema_migrations_once(conn: Any) -> None:
-    """Run schema migrations only once per process to keep connection acquisition lightweight."""
+    """Serialize migrations and avoid retry storms."""
 
-    global _migrations_initialized
+    from psycopg2.extensions import TRANSACTION_STATUS_INERROR
+
+    global _migrations_initialized, _migration_retry_after
+
     if _migrations_initialized:
+        return
+
+    if time.monotonic() < _migration_retry_after:
         return
 
     with _migration_lock:
         if _migrations_initialized:
             return
 
+        if time.monotonic() < _migration_retry_after:
+            return
+
         cursor = None
+
         try:
             cursor = conn.cursor(cursor_factory=RealDictCursor)
+
+            cursor.execute("SET LOCAL lock_timeout = '3s'")
+
+            cursor.execute("""
+                SELECT pg_try_advisory_xact_lock(73601201)
+                AS acquired
+            """)
+
+            if not cursor.fetchone()["acquired"]:
+                conn.rollback()
+                _migration_retry_after = time.monotonic() + 30
+                logger.info("Schema migration deferred: another process")
+                return
+
             _ensure_schema_migrations(cursor)
+
+            if conn.get_transaction_status() == TRANSACTION_STATUS_INERROR:
+                raise RuntimeError("Migration transaction is aborted")
+
             conn.commit()
+
             _migrations_initialized = True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"Schema migration check failed: {exc}")
+            _migration_retry_after = 0.0
+
+            logger.info("Schema migrations completed successfully")
+
+        except Exception as exc:
             conn.rollback()
+            _SCHEMA_MIGRATIONS_DONE.clear()
+            _migration_retry_after = time.monotonic() + 30
+
+            logger.warning(
+                "Schema migration deferred for 30 seconds: %s",
+                exc,
+            )
+
         finally:
             if cursor:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
+                cursor.close()
 
 
 def _migration_primary_channel(cursor: Any) -> None:
@@ -338,27 +376,58 @@ def _migration_primary_channel(cursor: Any) -> None:
 
 
 def _migration_bigint_ids(cursor: Any) -> None:
-    """Ensure node id columns are BIGINT to avoid overflow."""
-    alter_statements = [
-        "ALTER TABLE node_info ALTER COLUMN node_id TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN from_node_id TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN to_node_id TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN mesh_packet_id TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN rx_time TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN next_hop TYPE BIGINT",
-        "ALTER TABLE packet_history ALTER COLUMN relay_node TYPE BIGINT",
+    """Only alter node ID columns that are not already BIGINT."""
+
+    columns = [
+        ("node_info", "node_id"),
+        ("packet_history", "from_node_id"),
+        ("packet_history", "to_node_id"),
+        ("packet_history", "mesh_packet_id"),
+        ("packet_history", "rx_time"),
+        ("packet_history", "next_hop"),
+        ("packet_history", "relay_node"),
     ]
 
-    for stmt in alter_statements:
-        try:
-            cursor.execute(stmt)
-        except Exception as exc:  # noqa: BLE001
-            msg = str(exc).lower()
-            if "does not exist" in msg or "cannot alter type" in msg:
-                continue
-            if "integer out of range" in msg:
-                continue
-            raise
+    cursor.execute("""
+        SELECT table_name, column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name IN ('node_info', 'packet_history')
+    """)
+
+    types = {
+        (row["table_name"], row["column_name"]): row["data_type"]
+        for row in cursor.fetchall()
+    }
+
+    altered = 0
+    skipped = 0
+
+    for table, column in columns:
+        current_type = types.get((table, column))
+
+        if current_type is None:
+            logger.warning(
+                "Migration column missing: %s.%s",
+                table, column,
+            )
+            continue
+
+        if current_type == "bigint":
+            skipped += 1
+            continue
+
+        cursor.execute(
+            f"ALTER TABLE public.{table} "
+            f"ALTER COLUMN {column} TYPE BIGINT"
+        )
+
+        altered += 1
+
+    logger.info(
+        "BIGINT migration: %s altered, %s already BIGINT",
+        altered, skipped,
+    )
 
 
 def _migration_packet_indexes(cursor: Any) -> None:
