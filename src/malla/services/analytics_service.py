@@ -426,24 +426,29 @@ class AnalyticsService:
             since_timestamp = now_ts - hours * 3600
             seven_days_ago = now_ts - 7 * 24 * 3600
 
-            packet_stats = AnalyticsService._get_packet_statistics(
-                filters, since_timestamp
+            def timed_stage(func, *args):
+                started = time.perf_counter()
+                try:
+                    return func(*args)
+                finally:
+                    logger.info(
+                        "Analytics stage %s: %.3fs",
+                        func.__name__,
+                        time.perf_counter() - started,
+                    )
+
+            packet_stats = timed_stage(AnalyticsService._get_packet_statistics, filters, since_timestamp
             )
-            node_stats = AnalyticsService._get_node_activity_statistics(
-                filters, since_timestamp
+            node_stats = timed_stage(AnalyticsService._get_node_activity_statistics, filters, since_timestamp
             )
-            signal_stats = AnalyticsService._get_signal_quality_statistics(
-                filters, since_timestamp
+            signal_stats = timed_stage(AnalyticsService._get_signal_quality_statistics, filters, since_timestamp
             )
-            temporal_stats = AnalyticsService._get_temporal_patterns(
-                filters, since_timestamp
+            temporal_stats = timed_stage(AnalyticsService._get_temporal_patterns, filters, since_timestamp
             )
-            top_nodes = AnalyticsService._get_top_active_nodes(filters, seven_days_ago)
-            packet_types = AnalyticsService._get_packet_type_distribution(
-                filters, since_timestamp
+            top_nodes = timed_stage(AnalyticsService._get_top_active_nodes, filters, seven_days_ago)
+            packet_types = timed_stage(AnalyticsService._get_packet_type_distribution, filters, since_timestamp
             )
-            gateway_stats = AnalyticsService._get_gateway_distribution(
-                filters, since_timestamp
+            gateway_stats = timed_stage(AnalyticsService._get_gateway_distribution, filters, since_timestamp
             )
 
             result = {
@@ -843,22 +848,27 @@ class AnalyticsService:
             where_clause = " AND ".join(where_conditions)
 
             query = f"""
+                WITH top_nodes AS MATERIALIZED (
+                    SELECT
+                        ph.from_node_id AS node_id,
+                        COUNT(*) AS packet_count,
+                        AVG(CAST(ph.rssi AS FLOAT)) AS avg_rssi,
+                        AVG(CAST(ph.snr AS FLOAT)) AS avg_snr,
+                        MAX(ph.timestamp) AS last_seen
+                    FROM packet_history ph
+                    WHERE {where_clause}
+                    GROUP BY ph.from_node_id
+                    ORDER BY packet_count DESC, ph.from_node_id
+                    LIMIT 10
+                )
                 SELECT
-                    ph.from_node_id AS node_id,
-                    MAX(ni.long_name) AS long_name,
-                    MAX(ni.short_name) AS short_name,
-                    MAX(ni.hw_model) AS hw_model,
-                    COUNT(*) AS packet_count,
-                    AVG(CAST(ph.rssi AS FLOAT)) AS avg_rssi,
-                    AVG(CAST(ph.snr AS FLOAT)) AS avg_snr,
-                    MAX(ph.timestamp) AS last_seen
-                FROM packet_history ph
-                LEFT JOIN node_info ni ON ph.from_node_id = ni.node_id
-                WHERE {where_clause}
-                GROUP BY ph.from_node_id
-                HAVING COUNT(*) > 0
-                ORDER BY packet_count DESC
-                LIMIT 10
+                    t.*,
+                    ni.long_name,
+                    ni.short_name,
+                    ni.hw_model
+                FROM top_nodes t
+                LEFT JOIN node_info ni ON t.node_id = ni.node_id
+                ORDER BY t.packet_count DESC, t.node_id
             """
 
             conn = get_db_connection()
