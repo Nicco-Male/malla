@@ -20,10 +20,10 @@
     <div class="row mb-4">
         <div class="col d-flex justify-content-between align-items-center flex-wrap gap-2">
             <h1 class="h2 mb-0">Mesh Metrics</h1>
-            <div class="d-flex align-items-center gap-2">
+            <div class="d-flex align-items-center flex-wrap gap-2">
                 <div class="d-flex align-items-center gap-1">
                     <label for="analyticsTimeRange" class="form-label small mb-0">Time range</label>
-                    <select class="form-select form-select-sm" id="analyticsTimeRange"
+                    <select class="form-select form-select-sm" id="analyticsTimeRange" style="min-width:110px;width:auto;"
                         aria-label="Analytics time range">
                         <option value="1">Last 1h</option>
                         <option value="6">Last 6h</option>
@@ -35,7 +35,7 @@
                     <input class="form-check-input" type="checkbox" id="autoRefreshToggle">
                     <label class="form-check-label small" for="autoRefreshToggle">Auto-refresh</label>
                 </div>
-                <select class="form-select form-select-sm" id="autoRefreshInterval" aria-label="Auto-refresh interval">
+                <select class="form-select form-select-sm" id="autoRefreshInterval" style="width:auto;min-width:80px;" aria-label="Auto-refresh interval">
                     <option value="30">30s</option>
                     <option value="60" selected>60s</option>
                     <option value="300">5m</option>
@@ -352,7 +352,7 @@
                             <tr>
                                 <th>Node</th>
                                 <th>Messages</th>
-                                <th>Signal</th>
+                                <th title="Historical RF aggregates pending validation">Signal</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -1016,22 +1016,42 @@
     }
 
     function createHopDistributionChart(temporalData) {
-        // Create a simple hop distribution chart based on available data
         hideLoadingSpinner('hopDistributionChart');
+
         const ctx = document.getElementById('hopDistributionChart');
         if (!ctx) return;
 
+        const routing = temporalData?.routing_distribution;
         const colors = getChartColors();
 
-        // For now, create a chart showing message routing efficiency
-        // This could be enhanced with actual hop count data from the API
+        if (!routing) {
+            const previous = Chart.getChart(ctx);
+            if (previous) previous.destroy();
+            return;
+        }
+
         chartInstances.hopDistributionChart = createDashboardChart(ctx, {
             type: 'doughnut',
             data: {
-                labels: ['Direct Messages', 'Routed Messages', 'Multi-hop Messages'],
+                labels: [
+                    'Direct (0 hops)',
+                    'Single hop',
+                    'Multi-hop (2+)',
+                    'Unknown / ambiguous'
+                ],
                 datasets: [{
-                    data: [60, 30, 10], // Placeholder data - could be enhanced with real hop analysis
-                    backgroundColor: [colors.success, colors.warning, colors.danger]
+                    data: [
+                        routing.direct || 0,
+                        routing.single_hop || 0,
+                        routing.multi_hop || 0,
+                        routing.unknown || 0
+                    ],
+                    backgroundColor: [
+                        colors.success,
+                        colors.warning,
+                        colors.danger,
+                        colors.secondary
+                    ]
                 }]
             },
             options: {
@@ -1175,24 +1195,9 @@
             const nodeName = node.display_name || `!${node.node_id.toString(16).padStart(8, '0')}`;
             const nodeLink = `/node/${node.node_id}`;
 
-            // Signal quality indicator
-            let signalClass = 'text-muted';
-            let signalText = 'N/A';
-            if (node.avg_rssi && node.avg_rssi !== 0) {
-                if (node.avg_rssi > -70) {
-                    signalClass = 'text-success';
-                    signalText = 'Excellent';
-                } else if (node.avg_rssi > -80) {
-                    signalClass = 'text-warning';
-                    signalText = 'Good';
-                } else if (node.avg_rssi > -90) {
-                    signalClass = 'text-info';
-                    signalText = 'Fair';
-                } else {
-                    signalClass = 'text-danger';
-                    signalText = 'Poor';
-                }
-            }
+            // Historical aggregates still contain unvalidated RF samples.
+            const signalClass = 'text-muted';
+            const signalText = 'Not validated';
 
             row.innerHTML = `
             <td><a href="${nodeLink}" class="text-decoration-none">${nodeName}</a></td>

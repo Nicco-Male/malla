@@ -69,8 +69,8 @@ class DashboardRepository:
                         COUNT(CASE WHEN timestamp > %s THEN 1 END) as recent_packets,
                         COUNT(DISTINCT gateway_id)
                             FILTER (WHERE timestamp <= %s) AS total_gateways,
-                        AVG(CASE WHEN rssi IS NOT NULL AND rssi != 0 THEN rssi END) as avg_rssi,
-                        AVG(CASE WHEN snr IS NOT NULL THEN snr END) as avg_snr,
+                        AVG(rssi) FILTER (WHERE rssi BETWEEN -150 AND -1) as avg_rssi,
+                        AVG(snr) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision) as avg_snr,
                         SUM(CASE WHEN processed_successfully = TRUE THEN 1 ELSE 0 END) as successful_packets,
                         CASE WHEN COUNT(*) > 0
                              THEN ROUND(SUM(CASE WHEN processed_successfully = TRUE THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1)

@@ -461,7 +461,7 @@ class AnalyticsService:
             }
 
             # Save to cache
-            AnalyticsService._CACHE[cache_key] = (now_ts, result)
+            AnalyticsService._CACHE[cache_key] = (time.time(), result)
 
             logger.info("Analytics data computed successfully (cached)")
             return result
@@ -665,20 +665,20 @@ class AnalyticsService:
             cursor.execute(
                 f"""
                 SELECT
-                    AVG(CASE WHEN rssi IS NOT NULL AND rssi != 0 THEN rssi END) as avg_rssi,
-                    AVG(CASE WHEN snr IS NOT NULL THEN snr END) as avg_snr,
-                    COUNT(CASE WHEN rssi IS NOT NULL AND rssi != 0 THEN 1 END) as rssi_count,
-                    COUNT(CASE WHEN snr IS NOT NULL THEN 1 END) as snr_count,
+                    AVG(rssi) FILTER (WHERE rssi BETWEEN -150 AND -1) as avg_rssi,
+                    AVG(snr) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision) as avg_snr,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1) as rssi_count,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision) as snr_count,
                     -- RSSI distribution
-                    SUM(CASE WHEN rssi > -70 THEN 1 ELSE 0 END) as rssi_excellent,
-                    SUM(CASE WHEN rssi > -80 AND rssi <= -70 THEN 1 ELSE 0 END) as rssi_good,
-                    SUM(CASE WHEN rssi > -90 AND rssi <= -80 THEN 1 ELSE 0 END) as rssi_fair,
-                    SUM(CASE WHEN rssi <= -90 THEN 1 ELSE 0 END) as rssi_poor,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND (rssi > -70)) as rssi_excellent,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND (rssi > -80 AND rssi <= -70)) as rssi_good,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND (rssi > -90 AND rssi <= -80)) as rssi_fair,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND (rssi <= -90)) as rssi_poor,
                     -- SNR distribution
-                    SUM(CASE WHEN snr > 10 THEN 1 ELSE 0 END) as snr_excellent,
-                    SUM(CASE WHEN snr > 5 AND snr <= 10 THEN 1 ELSE 0 END) as snr_good,
-                    SUM(CASE WHEN snr > 0 AND snr <= 5 THEN 1 ELSE 0 END) as snr_fair,
-                    SUM(CASE WHEN snr <= 0 THEN 1 ELSE 0 END) as snr_poor
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision AND (snr > 10)) as snr_excellent,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision AND (snr > 5 AND snr <= 10)) as snr_good,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision AND (snr > 0 AND snr <= 5)) as snr_fair,
+                    COUNT(*) FILTER (WHERE rssi BETWEEN -150 AND -1 AND snr > '-Infinity'::double precision AND snr < 'Infinity'::double precision AND (snr <= 0)) as snr_poor
                 FROM packet_history
                 WHERE {where_clause}
             """,
@@ -722,8 +722,8 @@ class AnalyticsService:
         }
 
         return {
-            "avg_rssi": round(row["avg_rssi"], 2) if row["avg_rssi"] else None,
-            "avg_snr": round(row["avg_snr"], 2) if row["avg_snr"] else None,
+            "avg_rssi": round(row["avg_rssi"], 2) if row["avg_rssi"] is not None else None,
+            "avg_snr": round(row["avg_snr"], 2) if row["avg_snr"] is not None else None,
             "rssi_distribution": rssi_distribution,
             "snr_distribution": snr_distribution,
             "total_measurements": max(row["rssi_count"] or 0, row["snr_count"] or 0),
@@ -770,6 +770,18 @@ class AnalyticsService:
                 FLOOR((timestamp - %s) / 3600)::integer AS bucket,
                 to_char(to_timestamp(timestamp), 'HH24') AS hour,
                 COUNT(*) AS total_packets,
+                COUNT(*) FILTER (
+                    WHERE hop_start BETWEEN 1 AND 7 AND hop_limit BETWEEN 0 AND hop_start
+                      AND hop_start = hop_limit
+                ) AS direct_packets,
+                COUNT(*) FILTER (
+                    WHERE hop_start BETWEEN 1 AND 7 AND hop_limit BETWEEN 0 AND hop_start
+                      AND hop_start - hop_limit = 1
+                ) AS single_hop_packets,
+                COUNT(*) FILTER (
+                    WHERE hop_start BETWEEN 1 AND 7 AND hop_limit BETWEEN 0 AND hop_start
+                      AND hop_start - hop_limit >= 2
+                ) AS multi_hop_packets,
                 SUM(CASE WHEN processed_successfully = TRUE THEN 1 ELSE 0 END) AS successful_packets
             FROM packet_history
             WHERE {where_clause}
@@ -854,7 +866,26 @@ class AnalyticsService:
                 ) if count else 0,
             })
 
+        direct = sum(
+            row["direct_packets"] for row in rows
+        )
+        single = sum(
+            row["single_hop_packets"] for row in rows
+        )
+        multi = sum(
+            row["multi_hop_packets"] for row in rows
+        )
+        total = sum(
+            row["total_packets"] for row in rows
+        )
+
         return {
+            "routing_distribution": {
+                "direct": direct,
+                "single_hop": single,
+                "multi_hop": multi,
+                "unknown": total - direct - single - multi,
+            },
             "timeline": timeline,
             "hourly_breakdown": hourly_data,
             "peak_hour": peak_hour,
