@@ -873,8 +873,80 @@ class AnalyticsService:
 
             conn = get_db_connection()
             cursor = conn.cursor(cursor_factory=RealDictCursor)
-            cursor.execute(query, params)
-            rows = cursor.fetchall() or []
+            rows = None
+
+            if not filters:
+                try:
+                    cursor.execute("""
+                        SELECT to_regprocedure(
+                            'public.malla_world_get_top_nodes(double precision)'
+                        ) IS NOT NULL AS available
+                    """)
+
+                    if cursor.fetchone()["available"]:
+                        try:
+                            cursor.execute(
+                                "SET LOCAL statement_timeout = '2s'"
+                            )
+                            cursor.execute(
+                                "SET LOCAL lock_timeout = '250ms'"
+                            )
+
+                            cursor.execute("""
+                                SELECT public.malla_world_refresh_node_hourly()
+                                AS refreshed
+                            """)
+
+                            refreshed = cursor.fetchone()["refreshed"]
+                            conn.commit()
+
+                            logger.info(
+                                "Analytics hourly refresh: %s",
+                                refreshed,
+                            )
+
+                        except Exception:
+                            conn.rollback()
+                            logger.warning(
+                                "Analytics hourly refresh deferred",
+                                exc_info=True,
+                            )
+
+                        cursor.execute(
+                            "SET LOCAL statement_timeout = '8s'"
+                        )
+
+                        cursor.execute("""
+                            SELECT
+                                t.*,
+                                ni.long_name,
+                                ni.short_name,
+                                ni.hw_model
+                            FROM public.malla_world_get_top_nodes(
+                                %s::double precision
+                            ) t
+                            LEFT JOIN node_info ni USING (node_id)
+                            ORDER BY t.packet_count DESC, t.node_id
+                        """, [since_timestamp])
+
+                        rows = cursor.fetchall() or []
+
+                        logger.info(
+                            "Analytics hourly aggregate HIT: %s nodes",
+                            len(rows),
+                        )
+
+                except Exception:
+                    conn.rollback()
+
+                    logger.warning(
+                        "Analytics hourly aggregate fallback",
+                        exc_info=True,
+                    )
+
+            if rows is None:
+                cursor.execute(query, params)
+                rows = cursor.fetchall() or []
         finally:
             if cursor:
                 cursor.close()
