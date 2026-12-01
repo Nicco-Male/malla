@@ -66,7 +66,7 @@
 
     <!-- Network Overview Cards - Redesigned for Heterogeneous Networks -->
     <div class="row mb-4 g-3">
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
                     <div class="metric-value">{{ stats.total_nodes }}</div>
@@ -77,7 +77,7 @@
                 </div>
             </div>
         </div>
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
                     <div class="metric-value text-success"
@@ -96,7 +96,7 @@
                 </div>
             </div>
         </div>
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
                     <div class="metric-value text-warning"
@@ -109,7 +109,7 @@
                 </div>
             </div>
         </div>
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
                     <div class="metric-value text-info"
@@ -122,10 +122,13 @@
                 </div>
             </div>
         </div>
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
-                    <div class="metric-value">{{ "{:,}".format(stats.total_packets) }}</div>
+                    <div class="metric-value"
+                        style="font-size:clamp(.85rem,1.4vw,1.5rem);
+                        white-space:nowrap; font-variant-numeric:tabular-nums;">
+                        {{ "{:,}".format(stats.total_packets) }}</div>
                     <div class="metric-label" data-bs-toggle="tooltip"
                         title="Total number of packets stored in the database">Total Messages <i
                             class="bi bi-info-circle-fill text-muted small"></i></div>
@@ -133,7 +136,7 @@
                 </div>
             </div>
         </div>
-        <div class="col-6 col-md-4 col-xl-2">
+        <div class="col-6 col-md-4 col-xxl-2">
             <div class="card h-100">
                 <div class="card-body card-metric">
                     {% set success_class = 'text-success' if stats.success_rate >= 95 else 'text-warning' if
@@ -155,12 +158,16 @@
         <div class="col-md-8 mb-4">
             <div class="card h-100">
                 <div class="card-header">
-                    <h5 class="card-title mb-0"><i class="bi bi-graph-up-arrow"></i> Network Activity Trends (24 Hours)
+                    <h5 class="card-title mb-0"><i class="bi bi-graph-up-arrow"></i> <span id="activityChartTitle">Network Activity Trends (24 Hours)</span>
                     </h5>
                 </div>
                 <div class="card-body">
-                    <div id="timeSeriesChartLoading" class="skeleton skeleton-chart"></div>
-                    <canvas id="timeSeriesChart" style="height: 300px; display: none;"></canvas>
+                    <div id="analyticsChartError"
+                         class="alert alert-warning d-none" role="alert"></div>
+                    <div style="position:relative; height:300px; min-width:0;">
+                        <div id="timeSeriesChartLoading" class="skeleton skeleton-chart"></div>
+                        <canvas id="timeSeriesChart" style="display:none;"></canvas>
+                    </div>
                 </div>
             </div>
         </div>
@@ -476,6 +483,7 @@
     let chartInstances = {}; // Store chart instances for theme updates
     let autoRefreshTimer = null;
     let analyticsHours = 24;
+    let analyticsRequestId = 0;
 
     // Get theme-aware colors for charts
     function getChartColors() {
@@ -664,6 +672,7 @@
     });
 
     async function loadAnalyticsData() {
+        const requestId = ++analyticsRequestId;
         try {
             const url = new URL('/api/analytics', window.location.origin);
             if (analyticsHours && Number.isFinite(analyticsHours)) {
@@ -673,7 +682,12 @@
             if (!response.ok) {
                 throw new Error(`HTTP error! status: ${response.status}`);
             }
-            analyticsData = await response.json();
+            const loadedData = await response.json();
+            if (requestId !== analyticsRequestId) return;
+            analyticsData = loadedData;
+
+            const errorBox = document.getElementById('analyticsChartError');
+            if (errorBox) errorBox.classList.add('d-none');
 
             // Render all charts and tables with loaded data
             createTimeSeriesChart(analyticsData.temporal_patterns);
@@ -691,6 +705,7 @@
             loadDashboardChannelStats();
 
         } catch (error) {
+            if (requestId !== analyticsRequestId) return;
             console.error('Error loading analytics data:', error);
             // Hide loading spinners and show error message
             hideAllLoadingSpinners();
@@ -715,7 +730,7 @@
         if (!temporalData || !Array.isArray(temporalData.hourly_breakdown)) {
             return;
         }
-        const breakdown = temporalData.hourly_breakdown;
+        const breakdown = temporalData.timeline || temporalData.hourly_breakdown;
         if (breakdown.length < 4) {
             // Not enough resolution to compute a meaningful trend
             return;
@@ -831,8 +846,18 @@
     }
 
     function showErrorMessage(message) {
-        // You could implement a toast notification here
         console.error(message);
+        const errorBox = document.getElementById('analyticsChartError');
+        if (errorBox) {
+            errorBox.textContent = message;
+            errorBox.classList.remove('d-none');
+        }
+    }
+
+    function createDashboardChart(ctx, config) {
+        const previous = Chart.getChart(ctx);
+        if (previous) previous.destroy();
+        return new Chart(ctx, config);
     }
 
     function createTimeSeriesChart(temporalData) {
@@ -846,15 +871,30 @@
         const labels = [];
         const data = [];
 
-        temporalData.hourly_breakdown.forEach(item => {
-            labels.push(`${item.hour}:00`);
+        const timeline = temporalData.timeline;
+        const series = Array.isArray(timeline)
+            ? timeline : temporalData.hourly_breakdown;
+
+        const title = document.getElementById('activityChartTitle');
+        if (title) {
+            title.textContent = `Network Activity Trends (${analyticsHours} Hours)`;
+        }
+
+        series.forEach(item => {
+            labels.push(item.timestamp != null
+                ? new Date(item.timestamp * 1000).toLocaleString(
+                    undefined,
+                    {day:'2-digit', month:'2-digit',
+                     hour:'2-digit', minute:'2-digit'}
+                )
+                : `${item.hour}:00`);
             data.push(item.total_packets);
         });
 
         const colors = getChartColors();
         const options = getDefaultChartOptions();
 
-        chartInstances.timeSeriesChart = new Chart(ctx, {
+        chartInstances.timeSeriesChart = createDashboardChart(ctx, {
             type: 'line',
             data: {
                 labels: labels,
@@ -880,7 +920,7 @@
         const activityDist = nodeData.activity_distribution;
         const colors = getChartColors();
 
-        chartInstances.nodeActivityChart = new Chart(ctx, {
+        chartInstances.nodeActivityChart = createDashboardChart(ctx, {
             type: 'doughnut',
             data: {
                 labels: ['Very Active (>100)', 'Moderately Active (10-100)', 'Lightly Active (1-10)', 'Inactive'],
@@ -934,7 +974,7 @@
         options.plugins.legend.display = false;
         options.scales.x.ticks.maxRotation = 45;
 
-        chartInstances.gatewayActivityChart = new Chart(ctx, {
+        chartInstances.gatewayActivityChart = createDashboardChart(ctx, {
             type: 'bar',
             data: {
                 labels: labels,
@@ -961,7 +1001,7 @@
         const colors = getChartColors();
         const options = getDefaultChartOptions();
 
-        chartInstances.signalDistributionChart = new Chart(ctx, {
+        chartInstances.signalDistributionChart = createDashboardChart(ctx, {
             type: 'bar',
             data: {
                 labels: ['Excellent (>-70dBm)', 'Good (-70 to -80dBm)', 'Fair (-80 to -90dBm)', 'Poor (<-90dBm)'],
@@ -985,7 +1025,7 @@
 
         // For now, create a chart showing message routing efficiency
         // This could be enhanced with actual hop count data from the API
-        chartInstances.hopDistributionChart = new Chart(ctx, {
+        chartInstances.hopDistributionChart = createDashboardChart(ctx, {
             type: 'doughnut',
             data: {
                 labels: ['Direct Messages', 'Routed Messages', 'Multi-hop Messages'],
@@ -1026,7 +1066,7 @@
             colors.danger, colors.secondary, colors.primary, colors.success
         ];
 
-        chartInstances.packetTypesChart = new Chart(ctx, {
+        chartInstances.packetTypesChart = createDashboardChart(ctx, {
             type: 'pie',
             data: {
                 labels: labels,
@@ -1092,7 +1132,7 @@
         }
 
         const ctx = canvas.getContext('2d');
-        chartInstances.dashboardChannelsChart = new Chart(ctx, {
+        chartInstances.dashboardChannelsChart = createDashboardChart(ctx, {
             type: 'bar',
             data: {
                 labels: labels,

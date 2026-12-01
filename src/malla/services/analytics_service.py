@@ -443,8 +443,7 @@ class AnalyticsService:
             )
             signal_stats = timed_stage(AnalyticsService._get_signal_quality_statistics, filters, since_timestamp
             )
-            temporal_stats = timed_stage(AnalyticsService._get_temporal_patterns, filters, since_timestamp
-            )
+            temporal_stats = timed_stage(AnalyticsService._get_temporal_patterns, filters, since_timestamp, now_ts)
             top_nodes = timed_stage(AnalyticsService._get_top_active_nodes, filters, seven_days_ago)
             packet_types = timed_stage(AnalyticsService._get_packet_type_distribution, filters, since_timestamp
             )
@@ -731,14 +730,26 @@ class AnalyticsService:
         }
 
     @staticmethod
-    def _get_temporal_patterns(filters: dict, since_timestamp: float) -> dict[str, Any]:
+    def _get_temporal_patterns(filters: dict, since_timestamp: float, end_timestamp: float | None = None) -> dict[str, Any]:
         """Get temporal patterns (hourly breakdown) efficiently using SQL aggregation."""
 
         from ..database.connection import get_db_connection, put_db_connection
 
         # Build WHERE clause similarly to PacketRepository but simplified (only params we care about)
-        where_conditions: list[str] = ["timestamp >= %s"]
-        params: list[Any] = [since_timestamp]
+        from math import ceil
+
+        if end_timestamp is None:
+            end_timestamp = time.time()
+
+        where_conditions: list[str] = [
+            "timestamp >= %s",
+            "timestamp < %s",
+        ]
+        params: list[Any] = [
+            since_timestamp,
+            since_timestamp,
+            end_timestamp,
+        ]
 
         if filters.get("gateway_id"):
             where_conditions.append("gateway_id = %s")
@@ -756,12 +767,13 @@ class AnalyticsService:
 
         query = f"""
             SELECT
+                FLOOR((timestamp - %s) / 3600)::integer AS bucket,
                 to_char(to_timestamp(timestamp), 'HH24') AS hour,
                 COUNT(*) AS total_packets,
                 SUM(CASE WHEN processed_successfully = TRUE THEN 1 ELSE 0 END) AS successful_packets
             FROM packet_history
             WHERE {where_clause}
-            GROUP BY hour
+            GROUP BY bucket, hour
         """
 
         conn = None
@@ -787,10 +799,15 @@ class AnalyticsService:
         hourly_counts: dict[int, int] = defaultdict(int)
         hourly_success: dict[int, int] = defaultdict(int)
 
+        timeline_counts: dict[int, int] = defaultdict(int)
+        timeline_success: dict[int, int] = defaultdict(int)
+
         for row in rows:
             hour = int(row["hour"])
-            hourly_counts[hour] = row["total_packets"]
-            hourly_success[hour] = row["successful_packets"]
+            hourly_counts[hour] += row["total_packets"]
+            timeline_counts[row["bucket"]] += row["total_packets"]
+            hourly_success[hour] += row["successful_packets"]
+            timeline_success[row["bucket"]] += row["successful_packets"]
 
         hourly_data: list[dict[str, Any]] = []
         for hour in range(24):
@@ -819,7 +836,26 @@ class AnalyticsService:
             else None
         )
 
+        timeline = []
+        bucket_count = max(
+            0, ceil((end_timestamp - since_timestamp) / 3600)
+        )
+
+        for bucket in range(bucket_count):
+            count = timeline_counts.get(bucket, 0)
+            success = timeline_success.get(bucket, 0)
+
+            timeline.append({
+                "timestamp": since_timestamp + bucket * 3600,
+                "total_packets": count,
+                "successful_packets": success,
+                "success_rate": round(
+                    success * 100 / count, 2
+                ) if count else 0,
+            })
+
         return {
+            "timeline": timeline,
             "hourly_breakdown": hourly_data,
             "peak_hour": peak_hour,
             "quiet_hour": quiet_hour,
