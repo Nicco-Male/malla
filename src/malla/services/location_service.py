@@ -1257,8 +1257,84 @@ class LocationService:
                     {where_sql}
                     GROUP BY from_node_id, gateway_id
                 """
-                cursor.execute(query, params)
-                rows = [dict(r) for r in cursor.fetchall()]
+                rows = None
+
+                try:
+                    cursor.execute("""
+                        SELECT
+                            to_regprocedure(
+                                'public.malla_world_get_rf(double precision,double precision,text)'
+                            ) IS NOT NULL AS rf_available,
+                            to_regprocedure(
+                                'public.malla_world_refresh_rf()'
+                            ) IS NOT NULL AS refresh_available
+                    """)
+
+                    capabilities = cursor.fetchone()
+
+                    if capabilities["rf_available"]:
+
+                        if capabilities["refresh_available"]:
+                            try:
+                                cursor.execute(
+                                    "SET LOCAL statement_timeout = '2s'"
+                                )
+                                cursor.execute(
+                                    "SET LOCAL lock_timeout = '250ms'"
+                                )
+
+                                cursor.execute("""
+                                    SELECT public.malla_world_refresh_rf()
+                                    AS refreshed
+                                """)
+
+                                refreshed = cursor.fetchone()["refreshed"]
+
+                                conn.commit()
+
+                                logger.info(
+                                    "RF aggregate refresh: %s historical days",
+                                    refreshed,
+                                )
+
+                            except Exception:
+                                conn.rollback()
+                                logger.warning(
+                                    "RF aggregate refresh deferred",
+                                    exc_info=True,
+                                )
+
+                        cursor.execute("""
+                            SELECT *
+                            FROM public.malla_world_get_rf(
+                                %s::double precision,
+                                %s::double precision,
+                                %s::text
+                            )
+                        """, [
+                            filters.get("start_time"),
+                            filters.get("end_time"),
+                            gw_hex if filters.get("gateway_id") is not None else None,
+                        ])
+
+                        rows = [dict(r) for r in cursor.fetchall()]
+
+                        logger.info(
+                            "RF aggregate HIT: %s directional links",
+                            len(rows),
+                        )
+
+                except Exception:
+                    conn.rollback()
+
+                    logger.warning(
+                        "RF aggregate fallback to packet history",
+                        exc_info=True,
+                    )
+
+                if rows is None:
+                    cursor.execute(query, params)
+                    rows = [dict(r) for r in cursor.fetchall()]
             finally:
                 if cursor:
                     cursor.close()
