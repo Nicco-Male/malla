@@ -1179,7 +1179,10 @@ class TracerouteService:
 
             try:
                 locations = LocationRepository.get_node_locations(
-                    {"node_ids": node_ids}
+                    {
+                        "node_ids": node_ids,
+                        "_world_latest_positions": True,
+                    }
                 )
                 location_map = {loc["node_id"]: loc for loc in locations}
                 logger.info(f"Found location data for {len(location_map)} nodes")

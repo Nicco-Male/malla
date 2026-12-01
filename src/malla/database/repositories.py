@@ -3688,8 +3688,158 @@ class LocationRepository:
                 query_start = time.time()
                 # Combine all parameters: node_ids first, then time filters, then row limit
                 all_params = candidate_params + time_params + [per_node_packet_lookback]
-                cursor.execute(query, all_params)
-                raw_rows = cursor.fetchall()
+                raw_rows = None
+
+                if (
+                    filters.get("_world_latest_positions")
+                                        and per_node_packet_lookback == 5
+                ):
+                    try:
+                        cursor.execute("""
+                            SELECT
+                                to_regclass(
+                                    'public.malla_world_position_cache'
+                                ) IS NOT NULL
+                                AND to_regclass(
+                                    'public.malla_world_position_queue'
+                                ) IS NOT NULL AS available
+                        """)
+
+                        if cursor.fetchone()["available"]:
+                            try:
+                                cursor.execute(
+                                    "SET LOCAL statement_timeout = '2s'"
+                                )
+                                cursor.execute(
+                                    "SET LOCAL lock_timeout = '250ms'"
+                                )
+                                cursor.execute("""
+                                    SELECT public.malla_world_refresh_positions(500)
+                                    AS refreshed
+                                """)
+                                refreshed = cursor.fetchone()["refreshed"]
+                                conn.commit()
+                                logger.info(
+                                    "World position cache refreshed: %s nodes",
+                                    refreshed,
+                                )
+                            except Exception:
+                                conn.rollback()
+                                logger.warning(
+                                    "Position refresh deferred",
+                                    exc_info=True,
+                                )
+
+                            # Nodes with newer packets than the requested end
+                            # must also use the historical lookup.
+                            dirty_sql = """
+                                SELECT node_id
+                                FROM public.malla_world_position_queue
+                            """
+                            dirty_params = []
+
+                            if filters.get("end_time"):
+                                dirty_sql += """
+                                    UNION
+                                    SELECT node_id
+                                    FROM public.malla_world_position_cache
+                                    WHERE timestamp > %s
+                                """
+                                dirty_params.append(filters["end_time"])
+
+                            scope_filter = ""
+                            scope_params = []
+
+                            if node_ids_params:
+                                dirty_sql = (
+                                    "SELECT node_id FROM ("
+                                    + dirty_sql
+                                    + ") dirty_candidates "
+                                    "WHERE node_id = ANY(%s::bigint[])"
+                                )
+                                dirty_params.append(node_ids_params)
+
+                                scope_filter = " AND c.node_id = ANY(%s::bigint[])"
+                                scope_params = [node_ids_params]
+
+                            cache_query = (
+                                "WITH dirty AS (" + dirty_sql + """),
+                                positions AS (
+                                    SELECT
+                                        packet_id, node_id, portnum,
+                                        timestamp, raw_payload
+                                    FROM public.malla_world_position_cache c
+                                    WHERE NOT EXISTS (
+                                        SELECT 1 FROM dirty d
+                                        WHERE d.node_id = c.node_id
+                                    )
+                                    """
+                                + time_filter
+                                + scope_filter
+                                + """
+                                    UNION ALL
+                                    SELECT
+                                        p.id, d.node_id, p.portnum,
+                                        p.timestamp, p.raw_payload
+                                    FROM dirty d
+                                    CROSS JOIN LATERAL (
+                                        SELECT
+                                            id, portnum, timestamp, raw_payload
+                                        FROM public.packet_history
+                                        WHERE from_node_id = d.node_id
+                                          AND from_node_id IS NOT NULL
+                                          AND portnum IN (3, 73)
+                                          AND raw_payload IS NOT NULL
+                                        """
+                                + time_filter
+                                + """
+                                        ORDER BY timestamp DESC, id DESC
+                                        LIMIT 5
+                                    ) p
+                                )
+                                SELECT
+                                    rp.node_id,
+                                    rp.portnum,
+                                    rp.timestamp,
+                                    rp.raw_payload,
+                                    ROW_NUMBER() OVER (
+                                        PARTITION BY rp.node_id
+                                        ORDER BY rp.timestamp DESC, rp.packet_id DESC
+                                    ) AS row_num,
+                                    ni.long_name,
+                                    ni.short_name,
+                                    ni.hw_model,
+                                    ni.role,
+                                    ni.primary_channel,
+                                    ('!' || lpad(to_hex(rp.node_id), 8, '0')) AS hex_id
+                                FROM positions rp
+                                LEFT JOIN public.node_info ni
+                                    ON rp.node_id = ni.node_id
+                                ORDER BY rp.node_id, row_num
+                                """
+                            )
+
+                            cursor.execute(
+                                cache_query,
+                                dirty_params + time_params + scope_params + time_params,
+                            )
+                            raw_rows = cursor.fetchall()
+
+                            logger.info(
+                                "World position cache HIT: %s packets",
+                                len(raw_rows),
+                            )
+
+                    except Exception:
+                        conn.rollback()
+                        logger.warning(
+                            "World position cache fallback to history",
+                            exc_info=True,
+                        )
+
+                if raw_rows is None:
+                    cursor.execute(query, all_params)
+                    raw_rows = cursor.fetchall()
                 timing_breakdown["sql_query"] = time.time() - query_start
     
                 # Decode position data

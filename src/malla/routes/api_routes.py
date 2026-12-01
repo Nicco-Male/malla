@@ -2507,7 +2507,9 @@ def api_locations():
 
         # 3. Get enhanced location data, passing pre-computed data
         locations = LocationService.get_node_locations(
-            filters, network_data=network_data, packet_links=packet_links
+            {**filters, "_world_latest_positions": True},
+            network_data=network_data,
+            packet_links=packet_links,
         )
 
         # 4. Get traceroute links, passing pre-computed network data
