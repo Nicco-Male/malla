@@ -1959,9 +1959,17 @@ def main() -> None:
     """Main function to start the MQTT client."""
     logging.info("Starting Meshtastic MQTT to PostgreSQL capture tool...")
 
+    mqtt_loop_alive = None
+
     # Start Prometheus metrics exporter if enabled
     if METRICS_ENABLED:
         try:
+            from prometheus_client import Gauge
+
+            mqtt_loop_alive = Gauge(
+                "malla_mqtt_loop_alive",
+                "MQTT network loop is running",
+            )
             start_http_server(METRICS_PORT)
             logging.info(f"Metrics exporter started on port {METRICS_PORT}")
         except Exception as exc:  # noqa: BLE001
@@ -2014,7 +2022,26 @@ def main() -> None:
         return
 
     # Start the MQTT client loop
-    mqtt_client.loop_start()
+    mqtt_loop_stopped = threading.Event()
+
+    def run_mqtt_loop():
+        try:
+            if mqtt_loop_alive is not None:
+                mqtt_loop_alive.set(1)
+            mqtt_client.loop_forever(retry_first_connection=True)
+        except Exception:
+            logging.exception("MQTT network loop terminated")
+        finally:
+            if mqtt_loop_alive is not None:
+                mqtt_loop_alive.set(0)
+            mqtt_loop_stopped.set()
+
+    mqtt_thread = threading.Thread(
+        target=run_mqtt_loop,
+        name="mqtt-supervised-loop",
+        daemon=True,
+    )
+    mqtt_thread.start()
     logging.info("MQTT client loop started. Capturing packets to database...")
 
     # Print initial statistics
@@ -2040,7 +2067,10 @@ def main() -> None:
     try:
         # Keep the main thread alive
         while True:
-            time.sleep(60)  # Print stats every minute
+            if mqtt_loop_stopped.wait(timeout=60):
+                raise RuntimeError(
+                    "MQTT loop stopped unexpectedly; restarting capture"
+                )
             stats = get_node_statistics()
             with ingest_stats_lock:
                 ingest_snapshot = ingest_stats.copy()
@@ -2075,9 +2105,8 @@ def main() -> None:
                 logging.warning("Cleanup thread did not finish gracefully")
 
         logging.info("Stopping MQTT client loop...")
-        mqtt_client.loop_stop()
-        logging.info("Disconnecting from MQTT broker...")
         mqtt_client.disconnect()
+        mqtt_thread.join(timeout=5)
         logging.info("Meshtastic MQTT to PostgreSQL capture tool stopped.")
 
 
