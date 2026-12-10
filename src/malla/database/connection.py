@@ -125,18 +125,16 @@ def put_db_connection(conn: Any) -> None:
         try:
             # Check if connection is still valid before returning to pool
             if hasattr(conn, "closed") and conn.closed:
-                logger.debug("Connection already closed, not returning to pool")
+                logger.debug("Discarding closed connection from pool")
+                _connection_pool.putconn(conn, close=True)
                 return
 
             try:
                 # Ensure no open transaction is left behind
                 conn.rollback()
             except Exception:
-                # Connection might be in a bad state, close it instead
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                # Discard broken connection and release its pool slot
+                _connection_pool.putconn(conn, close=True)
                 return
 
             # Return connection to pool - ThreadedConnectionPool handles keying automatically

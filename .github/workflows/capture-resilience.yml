@@ -1,0 +1,33 @@
+name: Capture resilience
+
+on:
+  push:
+    branches:
+      - fix/mqtt-capture-dedup
+      - fix/world-capture-resilience
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resilience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Docker image
+        run: docker build -t malla-resilience-test .
+
+      - name: Run isolated regression tests
+        run: |
+          docker run --rm --network none \
+            -e MALLA_SECRET_KEY=ci-test-key-not-for-production-123456789 \
+            -e MALLA_DATABASE_URL=postgresql://test:test@127.0.0.1/test \
+            --mount "type=bind,src=$PWD/tests/test_capture_resilience.py,dst=/tmp/test_capture_resilience.py,readonly" \
+            --entrypoint /app/.venv/bin/python \
+            malla-resilience-test \
+            /tmp/test_capture_resilience.py
